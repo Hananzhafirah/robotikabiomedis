@@ -1,0 +1,306 @@
+import cv2
+import numpy as np
+import requests
+import os
+import serial
+import time
+import keyboard
+
+# ── KONFIGURASI KAMERA ────────────────────────────────────────
+URL      = "http://172.20.10.2:8080/shot.jpg"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+LOWER_PINK = np.array([35,  50,  50])
+UPPER_PINK = np.array([85, 255, 255])
+MIN_AREA   = 500
+
+# Workspace dalam CM
+WORKSPACE_W_CM = 65.0
+WORKSPACE_H_CM = 45.0
+
+# Offset titik 0 robot dari tepi workspace
+OFFSET_E_CM = 16.4
+OFFSET_X_CM = 15.6
+OFFSET_Y_CM = 5.5
+
+# ── KONFIGURASI ROBOT ─────────────────────────────────────────
+PORT          = 'COM7'
+BAUD          = 115200
+X_FIXED       = 0
+E_FIXED       = 0
+Z_TRAVEL      = 0
+Z_PICK        = -83
+Z_LIFT        = 150
+GRIPPER_OPEN  = 150
+GRIPPER_CLOSE = 130
+
+# ── KONFIGURASI KECEPATAN ─────────────────────────────────────
+F_TRAVEL  = 100   # kecepatan gerak pindah posisi (mm/menit)
+F_PICK    = 100   # kecepatan turun/naik ke objek (mm/menit)
+HOME_WAIT = 2      # detik tunggu setelah G28
+# ─────────────────────────────────────────────────────────────
+
+# ── LOAD WORKSPACE (sekali di awal) ──────────────────────────
+workspace_pts = np.load(os.path.join(BASE_DIR, "workspace_pts.npy"))
+H             = np.load(os.path.join(BASE_DIR, "homography_matrix.npy"))
+
+# ══════════════════════════════════════════════════════════════
+#  FUNGSI KAMERA
+# ══════════════════════════════════════════════════════════════
+
+def get_frame(max_retry=5):
+    for attempt in range(max_retry):
+        try:
+            resp  = requests.get(URL, timeout=3)
+            arr   = np.frombuffer(resp.content, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is not None and frame.size > 0:
+                return frame
+            print(f"  [WARN] Frame kosong, retry {attempt+1}/{max_retry}...")
+        except Exception as e:
+            print(f"  [WARN] Gagal ambil frame ({e}), retry {attempt+1}/{max_retry}...")
+        time.sleep(0.3)
+    return None
+
+def pixel_to_robot(px, py):
+    pt       = np.array([[[float(px), float(py)]]], dtype=np.float32)
+    world_pt = cv2.perspectiveTransform(pt, H)
+    cam_x    = float(world_pt[0][0][0])
+    cam_y    = float(world_pt[0][0][1])
+
+    e_robot = (cam_x - OFFSET_E_CM) * 10
+    x_robot = (cam_x - OFFSET_X_CM) * -10
+    y_robot = (cam_y - OFFSET_Y_CM) * 10
+
+    return round(e_robot, 1), round(x_robot, 1), round(y_robot, 1)
+
+def is_inside_workspace(px, py):
+    polygon = workspace_pts.astype(np.int32).reshape((-1, 1, 2))
+    return cv2.pointPolygonTest(polygon, (float(px), float(py)), False) >= 0
+
+# ══════════════════════════════════════════════════════════════
+#  DETEKSI SEMUA OBJEK SEKALIGUS (dipanggil SEKALI di awal)
+# ══════════════════════════════════════════════════════════════
+
+def deteksi_semua_objek():
+    """
+    Tampilkan kamera live. User menekan 's' untuk mengonfirmasi
+    daftar semua objek yang terdeteksi, atau 'q' untuk batal.
+    Mengembalikan list koordinat semua objek valid.
+    """
+    print("\n=== DETEKSI SEMUA OBJEK ===")
+    print("Pastikan semua objek terlihat di workspace.")
+    print("Tekan 's' untuk konfirmasi semua objek | 'q' untuk batal\n")
+
+    while True:
+        frame = get_frame()
+        if frame is None:
+            print("  [ERROR] Tidak bisa ambil gambar. Cek koneksi kamera.")
+            pilihan = input("  Coba lagi? (y/n): ").strip().lower()
+            if pilihan != 'y':
+                return None
+            continue
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
+        pts_draw = workspace_pts.astype(np.int32).reshape((-1, 1, 2))
+        cv2.polylines(frame, [pts_draw], True, (0, 255, 0), 2)
+
+        mask   = cv2.inRange(hsv, LOWER_PINK, UPPER_PINK)
+        kernel = np.ones((5, 5), np.uint8)
+        mask   = cv2.morphologyEx(mask, cv2.MORPH_OPEN,  kernel)
+        mask   = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        detected = []
+
+        for cnt in contours:
+            if cv2.contourArea(cnt) < MIN_AREA:
+                continue
+            M = cv2.moments(cnt)
+            if M["m00"] == 0:
+                continue
+            cx = int(M["m10"] / M["m00"])
+            cy = int(M["m01"] / M["m00"])
+            if not is_inside_workspace(cx, cy):
+                continue
+
+            e_robot, x_robot, y_robot = pixel_to_robot(cx, cy)
+
+            if e_robot >= 0:
+                mode  = "E"
+                coord = e_robot
+                valid = (e_robot >= 0) and (y_robot >= 0)
+                label = f"E={e_robot} Y={y_robot}mm"
+            else:
+                mode  = "X"
+                coord = x_robot
+                valid = (y_robot >= 0)
+                label = f"X={x_robot}mm Y={y_robot}mm"
+
+            if not valid:
+                continue
+
+            detected.append({
+                "mode" : mode,
+                "coord": coord,
+                "y"    : y_robot,
+            })
+
+            # Beri nomor urut di tampilan
+            nomor = len(detected)
+            cv2.drawContours(frame, [cnt], -1, (0, 255, 0), 2)
+            cv2.circle(frame, (cx, cy), 6, (255, 0, 0), -1)
+            cv2.putText(frame, f"#{nomor} [{mode}] {label}",
+                        (cx + 10, cy - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+
+        cv2.putText(frame, f"Terdeteksi {len(detected)} objek valid",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        cv2.putText(frame, "'s' = konfirmasi semua  |  'q' = batal",
+                    (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+
+        cv2.imshow("Deteksi Semua Objek", frame)
+        key = cv2.waitKey(1) & 0xFF
+
+        if key == ord('s'):
+            cv2.destroyAllWindows()
+            if len(detected) == 0:
+                print("  Tidak ada objek valid. Coba lagi.")
+                continue
+            print(f"\n  {len(detected)} objek dikonfirmasi:")
+            for i, obj in enumerate(detected, 1):
+                if obj["mode"] == "E":
+                    print(f"    Objek #{i}: E={obj['coord']} (unit), Y={obj['y']}mm")
+                else:
+                    print(f"    Objek #{i}: X={obj['coord']}mm, Y={obj['y']}mm")
+            return detected
+
+        elif key == ord('q'):
+            cv2.destroyAllWindows()
+            print("  Deteksi dibatalkan.")
+            return None
+
+# ══════════════════════════════════════════════════════════════
+#  FUNGSI ROBOT
+# ══════════════════════════════════════════════════════════════
+
+def tunggu_selesai():
+    while True:
+        a    = ser.readline()
+        resp = a.decode("utf-8", errors="ignore").strip()
+        if resp:
+            print(f"  Respons: {resp}")
+        if "ok" in resp.lower():
+            break
+
+def send_gcode(cmd):
+    print(f"  Kirim: {cmd}")
+    ser.write((cmd + '\r').encode('utf-8'))
+    tunggu_selesai()
+
+def home():
+    print("\n  Home sedang dalam proses...")
+    ser.write(b'G28\r')
+    time.sleep(HOME_WAIT)
+    for _ in range(4):
+        line = ser.readline().decode('utf-8', errors='ignore').strip()
+        if line:
+            print(f"  {line}")
+    print("  Home selesai\n")
+
+def shutdown_robot():
+    print("\nMematikan robot...")
+    ser.write(b'G28\r')
+    time.sleep(HOME_WAIT)
+    send_gcode("M18")
+    ser.close()
+    print("Program selesai.")
+
+def pick_object(mode, coord, y, nomor, total):
+    z_pick = abs(Z_PICK)
+
+    if mode == "E":
+        x_pos = X_FIXED
+        e_pos = coord
+        print(f"\n  ── Pick objek #{nomor}/{total} [zona E] E={e_pos}, Y={y}mm ──")
+    else:
+        x_pos = coord
+        e_pos = E_FIXED
+        print(f"\n  ── Pick objek #{nomor}/{total} [zona X] X={x_pos}mm, Y={y}mm ──")
+
+    print("  [1] Gerak ke posisi objek + buka gripper...")
+    send_gcode(f"G0 X{x_pos} Y{y} Z0 E{e_pos} B{GRIPPER_OPEN} F{F_TRAVEL}")
+    time.sleep(0.5)
+
+    print(f"  [2] Turun ke objek (Z=-{z_pick}mm)...")
+    send_gcode(f"G0 X{x_pos} Y{y} Z-{z_pick} E{e_pos} B{GRIPPER_OPEN} F{F_PICK}")
+    time.sleep(0.5)
+
+    print("  [3] Tutup gripper...")
+    send_gcode("G100 B130,00")
+    time.sleep(0.5)
+
+    print(f"  [4] Angkat objek (Z={Z_LIFT}mm)...")
+    send_gcode(f"G0 X{x_pos} Y{y} Z{Z_LIFT} E{e_pos} F{F_PICK}")
+    time.sleep(0.5)
+
+    print("  [5] Taruh objek di drop zone...")
+    send_gcode(f"G0 X{X_FIXED} Y{y} Z{Z_PICK} E{355} F{F_TRAVEL}")
+    time.sleep(0.5)
+
+    print("  [6] Buka gripper...")
+    send_gcode("G100 B160,00")
+    time.sleep(0.5)
+
+    print(f"  ✓ Objek #{nomor} selesai di-drop.")
+
+# ══════════════════════════════════════════════════════════════
+#  MAIN PROGRAM
+# ══════════════════════════════════════════════════════════════
+
+print("=== SISTEM PICK AND PLACE RNV3 ===")
+print(f"  Offset E  : {OFFSET_E_CM} cm | Offset X: {OFFSET_X_CM} cm | Offset Y: {OFFSET_Y_CM} cm")
+print(f"  Kecepatan : F_TRAVEL={F_TRAVEL}  F_PICK={F_PICK}  HOME_WAIT={HOME_WAIT}s\n")
+
+# ── TAHAP 1: Deteksi SEMUA objek sebelum robot jalan ─────────
+daftar_objek = deteksi_semua_objek()
+
+if not daftar_objek:
+    print("\nTidak ada objek. Program selesai.")
+    exit()
+
+total = len(daftar_objek)
+print(f"\n  Total objek akan diambil: {total}")
+
+# ── TAHAP 2: Konfirmasi sebelum robot mulai ───────────────────
+mulai = input("\n  Tekan 'y' untuk mulai, lainnya untuk batal: ").strip().lower()
+if mulai != 'y':
+    print("  Dibatalkan.")
+    exit()
+
+# ── TAHAP 3: Hubungkan & home robot ──────────────────────────
+print("\nMenghubungkan ke robot...")
+ser = serial.Serial(PORT, BAUD, timeout=None)
+time.sleep(1)
+home()
+
+# ── TAHAP 4: Ambil objek satu per satu ───────────────────────
+for i, obj in enumerate(daftar_objek, 1):
+    print(f"\n{'='*50}")
+    print(f"  MENGAMBIL OBJEK #{i} dari {total}")
+    print(f"{'='*50}")
+
+    pick_object(obj["mode"], obj["coord"], obj["y"], i, total)
+
+    print(f"\n  [7] Kembali ke home setelah objek #{i}...")
+    home()
+
+    print(f"  ✓ Objek #{i}/{total} selesai.")
+
+# ── TAHAP 5: Semua selesai ────────────────────────────────────
+print(f"\n{'='*50}")
+print(f"  SEMUA {total} OBJEK SELESAI DIAMBIL!")
+print(f"{'='*50}")
+shutdown_robot()
